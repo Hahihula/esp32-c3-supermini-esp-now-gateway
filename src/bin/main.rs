@@ -1,58 +1,102 @@
 #![no_std]
 #![no_main]
-#![deny(
-    clippy::mem_forget,
-    reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
-    holding buffers for the duration of a data transfer."
-)]
 
 use embassy_executor::Spawner;
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Timer};
-use esp_hal::clock::CpuClock;
-use esp_hal::timer::timg::TimerGroup;
-use log::info;
+use esp_hal::{
+    Async,
+    gpio::{Level, Output},
+    interrupt::software::SoftwareInterruptControl,
+    timer::timg::TimerGroup,
+    usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx},
+};
+use static_cell::StaticCell;
 
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
-}
+// Import the panic handler
+use esp_backtrace as _;
 
 extern crate alloc;
 
 // This creates a default app-descriptor required by the esp-idf bootloader.
-// For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
 
+const MAX_BUFFER_SIZE: usize = 512;
+
+// The writer and reader tasks are taken directly from the working esp-hal example
+#[embassy_executor::task]
+async fn writer(
+    mut tx: UsbSerialJtagTx<'static, Async>,
+    signal: &'static Signal<NoopRawMutex, heapless::String<MAX_BUFFER_SIZE>>,
+) {
+    use core::fmt::Write;
+    embedded_io_async::Write::write_all(
+        &mut tx,
+        b"Hello async USB Serial JTAG. Type something and press Enter.\r\n",
+    )
+    .await
+    .unwrap();
+    loop {
+        let message = signal.wait().await;
+        signal.reset();
+        write!(&mut tx, "-- received '{}' --\r\n", message).unwrap();
+        embedded_io_async::Write::flush(&mut tx).await.unwrap();
+    }
+}
+
+#[embassy_executor::task]
+async fn reader(
+    mut rx: UsbSerialJtagRx<'static, Async>,
+    signal: &'static Signal<NoopRawMutex, heapless::String<MAX_BUFFER_SIZE>>,
+) {
+    let mut rbuf = [0u8; MAX_BUFFER_SIZE];
+    loop {
+        let r = embedded_io_async::Read::read(&mut rx, &mut rbuf).await;
+        match r {
+            Ok(len) => {
+                if len > 0 {
+                    let mut string_buffer: heapless::Vec<_, MAX_BUFFER_SIZE> = heapless::Vec::new();
+                    string_buffer.extend_from_slice(&rbuf[..len]).unwrap();
+                    signal.signal(heapless::String::from_utf8(string_buffer).unwrap());
+                }
+            }
+            Err(e) => esp_println::println!("RX Error: {:?}", e),
+        }
+    }
+}
+
 #[esp_rtos::main]
-async fn main(spawner: Spawner) -> ! {
-    // generator version: 1.0.1
+async fn main(spawner: Spawner) {
+    esp_println::println!("Init!");
 
     esp_println::logger::init_logger_from_env();
+    let peripherals = esp_hal::init(esp_hal::Config::default());
 
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
-    let peripherals = esp_hal::init(config);
+    // === CORRECT LED INITIALIZATION ===
+    // Using the correct syntax you pointed out.
+    let mut led = Output::new(peripherals.GPIO8, Level::Low, esp_hal::gpio::OutputConfig::default());
 
-    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 66320);
-
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_interrupt =
-        esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
+    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
 
-    info!("Embassy initialized!");
+    // === CORRECT USB SERIAL INITIALIZATION ===
+    // No pins need to be configured for the native USB peripheral.
+    let (rx, tx) = UsbSerialJtag::new(peripherals.USB_DEVICE)
+        .into_async()
+        .split();
 
-    let radio_init = esp_radio::init().expect("Failed to initialize Wi-Fi/BLE controller");
-    let (mut _wifi_controller, _interfaces) =
-        esp_radio::wifi::new(&radio_init, peripherals.WIFI, Default::default())
-            .expect("Failed to initialize Wi-Fi controller");
+    static SIGNAL: StaticCell<Signal<NoopRawMutex, heapless::String<MAX_BUFFER_SIZE>>> =
+        StaticCell::new();
+    let signal = &*SIGNAL.init(Signal::new());
 
-    // TODO: Spawn some tasks
-    let _ = spawner;
+    spawner.spawn(reader(rx, &signal)).unwrap();
+    spawner.spawn(writer(tx, &signal)).unwrap();
 
+    // === LED BLINK LOOP ===
+    // This keeps the main task alive and provides visual feedback.
     loop {
-        info!("Hello world!");
+        led.toggle();
         Timer::after(Duration::from_secs(1)).await;
     }
-
-    // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.0.0/examples/src/bin
 }

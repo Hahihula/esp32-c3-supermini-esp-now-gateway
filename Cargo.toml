@@ -60,6 +60,9 @@ smoltcp = { version = "0.12.0", default-features = false, features = [
 
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
+embassy-sync = "0.7.2"
+esp-backtrace = { version = "0.18", features = ["esp32c3", "panic-handler", "println"] }
+heapless = { version = "0.9", features = ["defmt"] }
 
 
 [profile.dev]
