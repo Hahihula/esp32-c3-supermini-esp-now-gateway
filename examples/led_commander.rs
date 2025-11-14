@@ -25,8 +25,8 @@ esp_bootloader_esp_idf::esp_app_desc!();
 // A smaller buffer for our commands
 const CMD_BUFFER_SIZE: usize = 64;
 
-// === MODIFIED: Command Processor Task ===
-// It now takes a Mutex to share the tx handle.
+// === Command Processor Task ===
+// It takes a Mutex to share the tx handle.
 #[embassy_executor::task]
 async fn command_processor(
     signal: &'static Signal<NoopRawMutex, String<CMD_BUFFER_SIZE>>,
@@ -73,7 +73,7 @@ async fn command_processor(
     }
 }
 
-// === MODIFIED: Reader Task ===
+// === Reader Task ===
 // It also takes the Mutex for the tx handle.
 #[embassy_executor::task]
 async fn reader(
@@ -138,14 +138,13 @@ async fn main(spawner: Spawner) {
         .into_async()
         .split();
 
-    // === NEW: Create a Mutex to share the tx handle ===
     static TX_MUTEX: StaticCell<Mutex<NoopRawMutex, UsbSerialJtagTx<'static, Async>>> = StaticCell::new();
     let tx_mutex = &*TX_MUTEX.init(Mutex::new(tx));
 
     static SIGNAL: StaticCell<Signal<NoopRawMutex, String<CMD_BUFFER_SIZE>>> = StaticCell::new();
     let signal = &*SIGNAL.init(Signal::new());
 
-    // === SPAWN TASKS WITH THE SHARED RESOURCES ===
+    // === SPAWN TASKS WITH SHARED RESOURCES ===
     spawner.spawn(reader(rx, signal, tx_mutex)).unwrap();
     spawner.spawn(command_processor(signal, led_mutex, tx_mutex)).unwrap();
 
