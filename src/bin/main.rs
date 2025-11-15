@@ -224,9 +224,9 @@ async fn listener(
             let mut tx = tx_mutex.lock().await;
             let mut writer = TerminalWriter::new(&mut *tx, true);
 
-            // Clear line and print received message
-            writer.clear_line().await.unwrap();
-            writer.writeln("\r\n--- Received Message ---\r").await.unwrap();
+            // Move to new line, print message, then signal redraw
+            writer.writeln("\r").await.unwrap();
+            writer.writeln("--- Received Message ---\r").await.unwrap();
             
             use heapless::String;
             use core::fmt::Write;
@@ -240,25 +240,25 @@ async fn listener(
             writer.write_info(&msg).await.unwrap();
         }
 
-        // Add peer if not exists
+        // Always try to add the peer - handle PeerExists gracefully
         if !manager.peer_exists(&r.info.src_address) {
-            manager
-                .add_peer(PeerInfo {
-                    interface: esp_radio::esp_now::EspNowWifiInterface::Sta,
-                    peer_address: r.info.src_address,
-                    lmk: None,
-                    channel: None,
-                    encrypt: false,
-                })
-                .unwrap();
+            let result = manager.add_peer(PeerInfo {
+                interface: esp_radio::esp_now::EspNowWifiInterface::Sta,
+                peer_address: r.info.src_address,
+                lmk: None,
+                channel: None,
+                encrypt: false,
+            });
             
-            let mut tx = tx_mutex.lock().await;
-            let mut writer = TerminalWriter::new(&mut *tx, true);
-            use heapless::String;
-            use core::fmt::Write;
-            let mut msg = String::<64>::new();
-            write!(&mut msg, "Added peer {:02X?}\r\n", r.info.src_address).ok();
-            writer.write_success(&msg).await.unwrap();
+            if result.is_ok() {
+                let mut tx = tx_mutex.lock().await;
+                let mut writer = TerminalWriter::new(&mut *tx, true);
+                use heapless::String;
+                use core::fmt::Write;
+                let mut msg = String::<64>::new();
+                write!(&mut msg, "Added peer {:02X?}\r\n", r.info.src_address).ok();
+                writer.write_success(&msg).await.unwrap();
+            }
         }
 
         // Signal terminal to redraw prompt
@@ -308,6 +308,25 @@ async fn main(spawner: Spawner) {
     let (manager, sender, receiver) = esp_now.split();
     let manager = &*mk_static!(EspNowManager<'static>, manager);
     let sender = &*mk_static!(Mutex<NoopRawMutex, EspNowSender<'static>>, Mutex::new(sender));
+
+    // CRITICAL: Add broadcast address as a peer BEFORE spawning listener task
+    // This is required to receive broadcast messages
+    esp_println::println!("Adding broadcast peer...");
+    match manager.add_peer(PeerInfo {
+        interface: esp_radio::esp_now::EspNowWifiInterface::Sta,
+        peer_address: BROADCAST_ADDRESS,
+        lmk: None,
+        channel: None,
+        encrypt: false,
+    }) {
+        Ok(()) => esp_println::println!("Broadcast peer added successfully"),
+        Err(e) => esp_println::println!("Broadcast peer add failed: {:?} (may already exist)", e),
+    }
+    
+    // Give the system a moment to register the peer
+    Timer::after(Duration::from_millis(100)).await;
+    
+    esp_println::println!("Ready to receive ESP-NOW messages");
 
     // Spawn tasks
     spawner

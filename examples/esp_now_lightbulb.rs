@@ -21,6 +21,7 @@ use embassy_time::{Duration, Timer};
 use esp_hal::{
     Async,
     clock::CpuClock,
+    efuse::Efuse,
     gpio::Level,
     interrupt::software::SoftwareInterruptControl,
     rmt::{PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
@@ -198,8 +199,12 @@ async fn esp_now_listener(
     state_mutex: &'static Mutex<NoopRawMutex, LedState>,
     update_signal: &'static Signal<NoopRawMutex, LedState>,
 ) {
+    esp_println::println!("ESP-NOW listener task started, waiting for messages...");
+    
     loop {
+        esp_println::println!("Waiting for ESP-NOW message...");
         let r = receiver.receive_async().await;
+        esp_println::println!("Message received!");
         
         // Add peer if not exists
         if !manager.peer_exists(&r.info.src_address) {
@@ -247,16 +252,34 @@ async fn esp_now_listener(
 
 /// Advertisement task - broadcasts presence on startup
 #[embassy_executor::task]
-async fn advertiser(sender_mutex: &'static Mutex<NoopRawMutex, EspNowSender<'static>>) {
+async fn advertiser(
+    sender_mutex: &'static Mutex<NoopRawMutex, EspNowSender<'static>>,
+    manager: &'static EspNowManager<'static>,
+) {
     // Wait a bit for system to stabilize
     Timer::after(Duration::from_secs(2)).await;
+    
+    // Add broadcast address as a peer
+    if !manager.peer_exists(&BROADCAST_ADDRESS) {
+        esp_println::println!("Adding broadcast peer...");
+        manager
+            .add_peer(PeerInfo {
+                interface: esp_radio::esp_now::EspNowWifiInterface::Sta,
+                peer_address: BROADCAST_ADDRESS,
+                lmk: None,
+                channel: None,
+                encrypt: false,
+            })
+            .ok();
+    }
     
     esp_println::println!("Broadcasting presence...");
     
     // Broadcast 3 times to ensure delivery
-    for _ in 0..3 {
+    for i in 0..3 {
         let mut sender = sender_mutex.lock().await;
-        sender.send_async(&BROADCAST_ADDRESS, b"LEDSTRIP_READY").await.ok();
+        let result = sender.send_async(&BROADCAST_ADDRESS, b"LEDSTRIP_READY").await;
+        esp_println::println!("Broadcast attempt {} - status: {:?}", i + 1, result);
         drop(sender);
         Timer::after(Duration::from_millis(500)).await;
     }
@@ -301,6 +324,11 @@ async fn main(spawner: Spawner) {
     let esp_now = interfaces.esp_now;
     esp_now.set_channel(11).unwrap();
 
+    // Get and print MAC address
+    let mac = Efuse::read_base_mac_address();
+    esp_println::println!("Device MAC address: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", 
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
     let (manager, sender, receiver) = esp_now.split();
     let manager = &*mk_static!(EspNowManager<'static>, manager);
     let sender = &*mk_static!(Mutex<NoopRawMutex, EspNowSender<'static>>, Mutex::new(sender));
@@ -316,7 +344,7 @@ async fn main(spawner: Spawner) {
     // Spawn tasks
     spawner.spawn(led_controller(channel, update_signal)).unwrap();
     spawner.spawn(esp_now_listener(receiver, manager, sender, state_mutex, update_signal)).unwrap();
-    spawner.spawn(advertiser(sender)).unwrap();
+    spawner.spawn(advertiser(sender, manager)).unwrap();
 
     esp_println::println!("Client ready!");
 
