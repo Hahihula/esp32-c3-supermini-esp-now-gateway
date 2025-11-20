@@ -224,9 +224,11 @@ async fn listener(
             let mut tx = tx_mutex.lock().await;
             let mut writer = TerminalWriter::new(&mut *tx, true);
 
-            // Move to new line, print message, then signal redraw
-            writer.writeln("\r").await.unwrap();
-            writer.writeln("--- Received Message ---\r").await.unwrap();
+            // Clear the current line and move cursor to start
+            writer.clear_line().await.unwrap();
+            
+            // Print message with proper formatting
+            writer.writeln("\r--- Received Message ---\r").await.unwrap();
             
             use heapless::String;
             use core::fmt::Write;
@@ -263,6 +265,9 @@ async fn listener(
 
         // Signal terminal to redraw prompt
         redraw_signal.signal(());
+        
+        // Small delay to ensure the message is processed
+        Timer::after(Duration::from_millis(10)).await;
     }
 }
 
@@ -299,18 +304,26 @@ async fn main(spawner: Spawner) {
     let wifi = peripherals.WIFI;
     let (mut controller, interfaces) =
         esp_radio::wifi::new(&esp_radio_ctrl, wifi, Default::default()).unwrap();
+    
+    // Set mode before starting
     controller.set_mode(esp_radio::wifi::WifiMode::Sta).unwrap();
     controller.start().unwrap();
+    controller.set_power_saving(esp_radio::wifi::PowerSaveMode::None).unwrap();
+    
+    // Small delay to ensure Wi-Fi is ready
+    Timer::after(Duration::from_millis(100)).await;
 
     let esp_now = interfaces.esp_now;
     esp_now.set_channel(11).unwrap();
+    
+    // Get and print ESP-NOW version
+    esp_println::println!("ESP-NOW version: {:?}", esp_now.version());
 
     let (manager, sender, receiver) = esp_now.split();
     let manager = &*mk_static!(EspNowManager<'static>, manager);
     let sender = &*mk_static!(Mutex<NoopRawMutex, EspNowSender<'static>>, Mutex::new(sender));
 
     // CRITICAL: Add broadcast address as a peer BEFORE spawning listener task
-    // This is required to receive broadcast messages
     esp_println::println!("Adding broadcast peer...");
     match manager.add_peer(PeerInfo {
         interface: esp_radio::esp_now::EspNowWifiInterface::Sta,
@@ -323,10 +336,17 @@ async fn main(spawner: Spawner) {
         Err(e) => esp_println::println!("Broadcast peer add failed: {:?} (may already exist)", e),
     }
     
-    // Give the system a moment to register the peer
-    Timer::after(Duration::from_millis(100)).await;
+    // Give the system more time to register the peer
+    Timer::after(Duration::from_millis(200)).await;
     
-    esp_println::println!("Ready to receive ESP-NOW messages");
+    // Prime ESP-NOW reception with a dummy broadcast
+    esp_println::println!("Priming ESP-NOW reception...");
+    {
+        let mut sender_lock = sender.lock().await;
+        let _ = sender_lock.send_async(&BROADCAST_ADDRESS, b"PING").await;
+    }
+    Timer::after(Duration::from_millis(100)).await;
+    esp_println::println!("ESP-NOW primed and ready to receive messages");
 
     // Spawn tasks
     spawner

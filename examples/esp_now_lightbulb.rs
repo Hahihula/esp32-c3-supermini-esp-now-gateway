@@ -320,6 +320,7 @@ async fn main(spawner: Spawner) {
         esp_radio::wifi::new(&esp_radio_ctrl, wifi, Default::default()).unwrap();
     controller.set_mode(esp_radio::wifi::WifiMode::Sta).unwrap();
     controller.start().unwrap();
+    controller.set_power_saving(esp_radio::wifi::PowerSaveMode::None).unwrap();
 
     let esp_now = interfaces.esp_now;
     esp_now.set_channel(11).unwrap();
